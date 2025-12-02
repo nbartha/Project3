@@ -1,1 +1,466 @@
 
+import os
+import shutil
+import zipfile
+from pathlib import Path
+import yaml
+import cv2
+import numpy as np
+import matplotlib.pyplot as plt
+from IPython.display import display, Markdown, Image as IPImage
+import subprocess, sys, importlib, time
+
+# --------------------- CONFIG ---------------------
+ZIP_PATH = "/content/Project 3 Data.zip"   # path to uploaded zip
+EXTRACT_ROOT = "/content/project3_data"    # where zip will be extracted
+OUTPUT_DIR = "/content/outputs"
+MASK_DIR = os.path.join(OUTPUT_DIR, "masking")
+TRAINING_OUT = os.path.join(OUTPUT_DIR, "training")
+EVAL_OUT = os.path.join(OUTPUT_DIR, "eval")
+os.makedirs(MASK_DIR, exist_ok=True)
+os.makedirs(TRAINING_OUT, exist_ok=True)
+os.makedirs(EVAL_OUT, exist_ok=True)
+
+# YOLO parameters (tune for GPU/memory)
+YOLO_PRETRAIN = "yolo11n.pt"
+YOLO_RUN_NAME = "pcb_yolo11n_final"
+EPOCHS = 50   # change to 3 for a quick smoke test
+BATCH = 8
+IMGSZ = 900
+
+# ----------------- helper functions -----------------
+def print_md(s):
+    display(Markdown(s))
+
+def safe_extract(zip_path, out_dir):
+    if os.path.isdir(out_dir) and any(Path(out_dir).rglob("*")):
+        print(f"Dataset already extracted at {out_dir}")
+        return
+    if not os.path.exists(zip_path):
+        raise FileNotFoundError(f"Zip file not found at {zip_path}")
+    print(f"Extracting {zip_path} -> {out_dir} ...")
+    os.makedirs(out_dir, exist_ok=True)
+    with zipfile.ZipFile(zip_path, 'r') as z:
+        z.extractall(out_dir)
+    print("Extraction done.")
+
+def find_yolo_base(root):
+    # Find folder containing both images/ and labels/ subfolders
+    for p in Path(root).rglob("images"):
+        parent = p.parent
+        images = parent / "images"
+        labels = parent / "labels"
+        if images.is_dir() and labels.is_dir():
+            # ensure at least some label files exist
+            label_count = len(list(labels.rglob("*.txt")))
+            if label_count > 0:
+                return str(parent)
+    # top-level fallback
+    if Path(root, "images").is_dir() and Path(root, "labels").is_dir():
+        return root
+    raise FileNotFoundError("YOLO-formatted dataset (images/ + labels/) not found in extracted archive.")
+
+def infer_class_ids_from_labels(labels_root):
+    ids = set()
+    for txt in Path(labels_root).rglob("*.txt"):
+        try:
+            with open(txt, "r") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    cls = int(float(line.strip().split()[0]))
+                    ids.add(cls)
+        except Exception:
+            continue
+    return sorted(ids)
+
+def build_data_yaml(base_dir, out_path="/content/data.yaml"):
+    images = Path(base_dir) / "images"
+    labels = Path(base_dir) / "labels"
+    train_imgs = images / "train"
+    val_imgs = images / "valid"
+    test_imgs = images / "test"
+    # fallback if train/valid/test missing
+    if not train_imgs.exists():
+        train_imgs = images
+    if not val_imgs.exists():
+        val_imgs = train_imgs
+    if not test_imgs.exists():
+        test_imgs = train_imgs
+    class_ids = infer_class_ids_from_labels(labels)
+    if not class_ids:
+        names = ["component_0"]
+    else:
+        # create compact names list 0..max but preserve missing ids by placeholder naming
+        max_id = max(class_ids)
+        names = []
+        for i in range(max_id + 1):
+            if i in class_ids:
+                names.append(f"component_{i}")
+            else:
+                names.append(f"unused_{i}")
+    data = {
+        "path": str(Path(base_dir).resolve()),
+        "train": str(train_imgs.resolve()),
+        "val": str(val_imgs.resolve()),
+        "test": str(test_imgs.resolve()),
+        "names": names
+    }
+    with open(out_path, "w") as f:
+        yaml.dump(data, f, sort_keys=False)
+    print(f"Wrote data.yaml to {out_path}; detected classes: {names}")
+    return out_path
+
+# ------------------- Step 0: Extract dataset -------------------
+safe_extract(ZIP_PATH, EXTRACT_ROOT)
+
+# ADDED LOGIC: Check for nested data.zip and extract it
+nested_data_zip_paths = list(Path(EXTRACT_ROOT).rglob("data.zip"))
+if nested_data_zip_paths:
+    print(f"Found nested data.zip(s): {nested_data_zip_paths}. Extracting them...")
+    for nested_zip_path in nested_data_zip_paths:
+        nested_extract_to = nested_zip_path.parent
+        print(f"Extracting {nested_zip_path} -> {nested_extract_to} ...")
+        try:
+            with zipfile.ZipFile(str(nested_zip_path), 'r') as z:
+                z.extractall(nested_extract_to)
+            print(f"Extraction of {nested_zip_path} complete.")
+            os.remove(nested_zip_path)
+        except Exception as e:
+            print(f"Error extracting nested zip {nested_zip_path}: {e}")
+
+YOLO_BASE = find_yolo_base(EXTRACT_ROOT)
+print("YOLO base detected at:", YOLO_BASE)
+
+DATA_YAML = build_data_yaml(YOLO_BASE, out_path="/content/data.yaml")
+
+# Display quick summary of counts
+def count_images_in_split(img_root):
+    for split in ["train","valid","test"]:
+        p = Path(img_root)/split
+        if p.exists():
+            c = sum(1 for _ in p.rglob("*") if _.suffix.lower() in [".jpg",".jpeg",".png"])
+            print(f"images/{split}: {c} images")
+        else:
+            print(f"images/{split}: MISSING (using top-level images)")
+
+count_images_in_split(os.path.join(YOLO_BASE,"images"))
+
+# ------------------- Step 1: OpenCV masking -------------------
+print_md("## Step 1 — OpenCV PCB Masking (figures saved and displayed)")
+
+def do_masking(search_root, out_dir):
+    # find motherboard image heuristically
+    candidates = [p for p in Path(search_root).rglob("*") if p.is_file() and p.suffix.lower() in [".jpg",".jpeg",".png"]]
+    # prefer filenames with 'motherboard' or 'board'
+    chosen = None
+    for p in candidates:
+        if "motherboard" in p.name.lower() or "board" in p.name.lower():
+            chosen = p
+            break
+    if chosen is None and candidates:
+        # choose the largest image
+        chosen = max(candidates, key=lambda p: p.stat().st_size)
+    if chosen is None:
+        print("No image found for masking; skipping masking step.")
+        return None
+    img_path = str(chosen)
+    img = cv2.imread(img_path)
+    if img is None:
+        print("Failed to read image for masking:", img_path)
+        return None
+    h,w = img.shape[:2]
+    # resize if huge
+    maxdim = 1200
+    if max(h,w) > maxdim:
+        scale = maxdim / max(h,w)
+        img = cv2.resize(img, (int(w*scale), int(h*scale)))
+    rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (7,7), 0)
+
+    # adaptive threshold and Canny edges
+    th = cv2.adaptiveThreshold(blur,255,cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 31, 9)
+    edges = cv2.Canny(blur, 50, 150)
+
+    combined = cv2.bitwise_or(th, edges)
+    cnts, _ = cv2.findContours(combined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    # save intermediate images
+    base = Path(out_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(base/"original.png"), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+    cv2.imwrite(str(base/"gray.png"), gray)
+    cv2.imwrite(str(base/"blur.png"), blur)
+    cv2.imwrite(str(base/"threshold.png"), th)
+    cv2.imwrite(str(base/"edges.png"), edges)
+    cv2.imwrite(str(base/"combined.png"), combined)
+
+    if not cnts:
+        print("No contours found. Saved intermediate images to", out_dir)
+        return str(base/"original.png")
+
+    best = max(cnts, key=cv2.contourArea)
+    area = cv2.contourArea(best)
+    # create mask and close small holes
+    mask = np.zeros_like(gray)
+    cv2.drawContours(mask, [best], -1, 255, thickness=cv2.FILLED)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15,15))
+    mask_closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    extracted = cv2.bitwise_and(rgb, rgb, mask=mask_closed)
+
+    cv2.imwrite(str(base/"mask_raw.png"), mask)
+    cv2.imwrite(str(base/"mask_closed.png"), mask_closed)
+    cv2.imwrite(str(base/"extracted_board.png"), cv2.cvtColor(extracted, cv2.COLOR_RGB2BGR))
+
+    # draw contour overlay for display
+    overlay = rgb.copy()
+    cv2.drawContours(overlay, [best], -1, (255,0,0), 3)
+    cv2.imwrite(str(base/"contour_overlay.png"), cv2.cvtColor(overlay, cv2.COLOR_RGB2BGR))
+
+    print(f"Masking complete. Largest contour area: {area:.1f}. Saved to", out_dir)
+    return str(base/"extracted_board.png")
+
+extracted_img = do_masking(EXTRACT_ROOT, MASK_DIR)
+
+# Display masking images with captions and short explanations
+def show_and_explain_masking(mask_dir):
+    def show(fname, caption, explanation):
+        path = os.path.join(mask_dir, fname)
+        if not os.path.exists(path):
+            return
+        display(IPImage(filename=path, width=600))
+        print_md(f"**{caption}**")
+        print(explanation); print()
+    show("original.png", "Original (selected) image", "Original image chosen for masking — used as the input.")
+    show("gray.png", "Grayscale + Blur", "Converted to grayscale and blurred to suppress noise.")
+    show("threshold.png", "Adaptive Threshold (binary)", "Adaptive threshold isolates high-contrast regions; useful when lighting is uneven.")
+    show("edges.png", "Canny Edge Map", "Edge detector highlighting borders; combined with threshold helps find PCB outline.")
+    show("combined.png", "Combined Threshold + Edges", "Union of threshold and edges used for robust contour extraction.")
+    show("contour_overlay.png", "Contour Overlay", "Largest detected contour (blue) — expected to capture the PCB boundary.")
+    show("mask_raw.png", "Raw Mask", "Mask derived from the largest contour; may contain holes that are filled in the closed mask.")
+    show("mask_closed.png", "Closed Mask", "Morphologically closed mask — fills small holes for cleaner extraction.")
+    show("extracted_board.png", "Final Extracted PCB", "Bitwise-and of the original image with the closed mask — this is the final extracted PCB used for step 2.")
+
+print_md("### Masking Figures and Explanations")
+show_and_explain_masking(MASK_DIR)
+
+# ------------------- Step 2: YOLOv11 training (install & import ultralytics) -------------------
+print_md("## Step 2 — YOLOv11 Training (Ultralytics)")
+
+def install_if_missing(pkg):
+    try:
+        importlib.import_module(pkg)
+    except Exception:
+        print(f"Installing {pkg} ...")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", pkg])
+
+install_if_missing("ultralytics")
+from ultralytics import YOLO
+
+print("Ultralytics imported. Version:", importlib.import_module("ultralytics").__version__)
+
+# Build YOLO model object (pretrained)
+yolo = YOLO(YOLO_PRETRAIN)  # will auto-download checkpoint if missing
+
+print_md("### Training configuration")
+print(f"- Pretrained checkpoint: {YOLO_PRETRAIN}")
+print(f"- run name: {YOLO_RUN_NAME}")
+print(f"- epochs: {EPOCHS}, batch: {BATCH}, imgsz: {IMGSZ}")
+print(f"- data yaml: {os.path.abspath('/content/data.yaml')}")
+
+# Train (synchronous)
+print_md("### Starting training ... (This runs synchronously; monitor the log.)")
+start_t = time.time()
+yolo.train(
+    data="/content/data.yaml",
+    epochs=EPOCHS,
+    batch=BATCH,
+    imgsz=IMGSZ,
+    name=YOLO_RUN_NAME,
+    workers=4
+)
+train_time = time.time() - start_t
+print(f"Training finished in {train_time/60:.1f} minutes (approx).")
+
+# find run folder and weights dynamically from 'runs/detect/'
+# Ultralytics saves to runs/detect/ and adds suffixes if names conflict
+all_detect_runs = sorted(Path("runs/detect").glob(f"{YOLO_RUN_NAME}*"), key=lambda p: p.stat().st_mtime, reverse=True)
+if not all_detect_runs:
+    raise FileNotFoundError(f"No YOLO training run directories found starting with '{YOLO_RUN_NAME}' in 'runs/detect/'.")
+
+run_dir = all_detect_runs[0] # pick the latest run directory
+weights_dir = run_dir / "weights"
+best_weights = weights_dir / "best.pt"
+last_weights = weights_dir / "last.pt"
+
+if not best_weights.exists():
+    # find any .pt in that weights dir if best.pt is not there
+    pts = list(weights_dir.glob("*.pt"))
+    if pts:
+        best_weights = pts[0]
+    else:
+        raise FileNotFoundError(f"No trained weights (.pt) found in: {weights_dir}")
+print("Best weights used for inference:", best_weights)
+
+# ------------------- Step 2b: Collect training metric images (if present) -------------------
+print_md("### Collecting training metrics images produced by ultralytics (if available)")
+def copy_if_exists(src, dst_dir):
+    if Path(src).exists():
+        dst_dir = Path(dst_dir)
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy(str(src), str(dst_dir/Path(src).name))
+        print("Copied", src, "->", dst_dir)
+        return True
+    return False
+
+# common places for ultralytics visuals
+possible_metrics_files = [
+    run_dir / "results.png",
+    run_dir / "plots" / "results.png",
+]
+# also try runs/detect/<run>/metrics/*.png (corrected path)
+metrics_dir = run_dir / "metrics"
+if metrics_dir.exists():
+    for f in metrics_dir.glob("*.png"):
+        shutil.copy(str(f), TRAINING_OUT)
+if copy_if_exists(run_dir / "results.png", TRAINING_OUT):
+    pass
+# copy results.csv if present
+if (run_dir / "results.csv").exists():
+    shutil.copy(str(run_dir / "results.csv"), TRAINING_OUT)
+
+# If no explicit metric images found, run a lightweight val to produce metrics
+if not any(Path(TRAINING_OUT).glob("*.png")):
+    print("No metric images found; running a validation pass to produce metrics (this may take a while).")
+    try:
+        # Ensure weights argument is correct for YOLO.val()
+        yolo.val(data="/content/data.yaml", model=str(best_weights)) # Changed 'weights' to 'model' if it was causing issues
+        # ultralytics sometimes prints the location; try to copy runs/val/* images
+        val_run = Path("runs/detect/val") # Ultralytics stores validation results under runs/detect/val
+        if val_run.exists():
+            for f in val_run.glob("*.*"):
+                if f.suffix.lower() in [".png",".jpg"]:
+                    shutil.copy(str(f), TRAINING_OUT)
+    except Exception as e:
+        print("Val pass failed or produced no images:", e)
+
+print_md("### Training metric files (copied to outputs/training)")
+print(os.listdir(TRAINING_OUT))
+
+# Display any training metric images with captions and short explanations
+def show_training_images(train_out):
+    imgs = sorted([p for p in Path(train_out).glob("*") if p.suffix.lower() in [".png",".jpg"]])
+    if not imgs:
+        print("No training images found to display.")
+        return
+    for p in imgs:
+        display(IPImage(filename=str(p), width=700))
+        print_md(f"**{p.name}**")
+        # Short generic explanation (professor can interpret precisely using saved image)
+        print("Figure shows training-generated metric. Use these for your report (precision-recall, loss curves, confusion matrix etc.).")
+        print()
+show_training_images(TRAINING_OUT)
+
+# ------------------- Step 3: Evaluate on 3 evaluation images -------------------
+print_md("## Step 3 — Inference on 3 Evaluation Images & Explanations")
+
+# find eval images (images/test or images/valid or top-level images)
+def find_eval_images(yolo_base, n=3):
+    candidates = []
+    for candidate in ["images/test", "images/eval", "images/valid", "images/train"]:
+        p = Path(yolo_base)/candidate
+        if p.exists():
+            imgs = sorted([str(x) for x in p.glob("*") if x.suffix.lower() in [".jpg",".jpeg",".png"]])
+            if imgs:
+                candidates.extend(imgs)
+    if not candidates:
+        # fallback: pick top-level images
+        imgs = sorted([str(x) for x in Path(yolo_base).rglob("*") if x.suffix.lower() in [".jpg",".jpeg",".png"]])
+        candidates = imgs
+    return candidates[:n]
+
+eval_imgs = find_eval_images(YOLO_BASE, n=3)
+print("Selected evaluation images:", eval_imgs)
+
+# load best weights for inference
+infer_model = YOLO(str(best_weights))
+
+# run predict for each eval image and save annotated outputs into EVAL_OUT
+for idx, img_path in enumerate(eval_imgs):
+    print(f"Predicting image {idx+1}/{len(eval_imgs)}: {img_path}")
+    # predict and save annotated results (Ultralytics saves to runs/detect/predict*)
+    # The predict method returns a list of Results objects
+    results_list = infer_model.predict(source=img_path, save=True, save_txt=True)
+    res = results_list[0] # Get the first (and likely only) Results object for a single image prediction
+
+    # locate most recent runs/detect/predict* folder
+    detect_runs = sorted(Path("runs/detect").glob("predict*"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if detect_runs:
+        latest = detect_runs[0]
+        out_files = [p for p in latest.glob("*") if p.suffix.lower() in [".jpg",".png"]]
+        for p in out_files:
+            dst = Path(EVAL_OUT)/f"eval_{idx+1}_{Path(img_path).stem}{p.suffix}"
+            shutil.copy(str(p), str(dst))
+            print("Saved annotated output to:", dst)
+    else:
+        print("Warning: no detect output found; check ultralytics predict save path.")
+
+# Display annotated eval images with short commentary
+def analyze_and_display_eval(eval_out_dir):
+    files = sorted([p for p in Path(eval_out_dir).glob("eval_*") if p.suffix.lower() in [".jpg",".png"]])
+    if not files:
+        print("No annotated evaluation images found.")
+        return
+    for p in files:
+        display(IPImage(filename=str(p), width=700))
+        print_md(f"**{p.name}**")
+        # Load optionally the corresponding .txt predictions if present and construct short commentary
+        txt_pred = Path(p.with_suffix(".txt"))
+        commentary = []
+        # Look for predictions in detect folder's txts (we saved them in runs/detect; we also copied annotated images)
+        pred_txts = list(Path("runs/detect").glob(f"*{p.stem.split('_',2)[-1]}*.txt"))
+        if pred_txts:
+            # grab first txt and parse classes and confidences if present
+            try:
+                with open(pred_txts[0], "r") as f:
+                    lines = [L.strip() for L in f if L.strip()]
+                if not lines:
+                    commentary.append("No predicted boxes (empty predictions).")
+                else:
+                    # parse predicted class ids
+                    parsed = []
+                    for L in lines:
+                        parts = L.split()
+                        cls = int(float(parts[0]))
+                        conf = float(parts[1]) if len(parts)>=2 else None
+                        parsed.append((cls, conf))
+                    # format
+                    s = ", ".join([f"{'component_'+str(cls)}{(' (conf='+('%.2f'%conf)+')' if conf is not None else '')}" for cls,conf in parsed[:5]])
+                    commentary.append("Top predicted boxes: " + s)
+            except Exception as e:
+                commentary.append("Could not read prediction text: " + str(e))
+        else:
+            commentary.append("Prediction text file not found; predictions were saved as annotated image only.")
+        # Short, generic evaluation guidance:
+        commentary.append("Evaluator notes: Check whether predicted bounding boxes align with actual components — see confusion matrix/PR curves in outputs/training/ for performance numbers.")
+        for c in commentary:
+            print("-", c)
+        print()
+
+analyze_and_display_eval(EVAL_OUT)
+
+def short_summary():
+    s = []
+    s.append("- Edge detection + adaptive threshold were used to identify the PCB boundary.\n- The largest external contour was selected as the PCB outline, morphologically closed, and used as a mask.\n- Saved figures: outputs/masking/edge_map (edges.png), threshold.png, mask_closed.png, extracted_board.png.\n")
+    s.append(f"- Model: YOLOv11-nano (pretrained: {YOLO_PRETRAIN}), trained for {EPOCHS} epochs with imgsz={IMGSZ} and batch={BATCH}.\n- Data YAML: /content/data.yaml\n- Training artifacts and metrics are in runs/detect/{YOLO_RUN_NAME} and copied to outputs/training/ for easy inclusion in the report.\n")
+    return "\n".join(s)
+
+print(short_summary())
+
+print(f"- Masking figures: {MASK_DIR}")
+print(f"- Training artifacts & metrics (Ultralytics): runs/detect/{YOLO_RUN_NAME}  and copies in {TRAINING_OUT}")
+print(f"- Annotated evaluation images: {EVAL_OUT}")
+
+
+
